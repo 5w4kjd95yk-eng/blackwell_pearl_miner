@@ -78,6 +78,16 @@ __global__ void advance_nonce(int8_t *a, unsigned long long *counter, int k) {
   int lane = threadIdx.x;
   a[size_t(M - 1) * k + lane] = 63 + ((nonce >> lane) & 1ull);
 }
+// Chunk start mark (one thread, before every chunk of kernel 780): copies the host stop request to the
+// device stop word the chunk reads and, unless stopped, counts the chunk's tiles and the progress.
+__global__ void mark(const volatile uint32_t *hstop, uint32_t *dstop, uint32_t *tiles, volatile uint32_t *progress, uint32_t count) {
+  const uint32_t stop = *hstop;
+  *dstop = stop;
+  if (!stop) {
+    *tiles += count;
+    *progress = *progress + 1u;
+  }
+}
 // 16-row fragments of a 128-component basis, biased by +32.
 __global__ void pack_basis_frag(const int8_t *input, uint8_t *output) {
   size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -161,6 +171,10 @@ PM_API int pm_merkle_root(const void *a, const void *key, const void *tree, void
   if (k < 2048 || k > 65536 || (k & (k - 1))) return cudaErrorInvalidValue;
   int nleaves = 32 * k, nonce_leaf = (M - 1) * k / 1024;
   update<<<1, 32, 0, (cudaStream_t)stream>>>((const uint32_t *)a, (const uint32_t *)key, (const uint32_t *)tree, (uint32_t *)root, nleaves, nonce_leaf);
+  return cudaGetLastError();
+}
+PM_API int pm_mark(const void *hstop, void *dstop, void *tiles, void *progress, int count, void *stream) {
+  mark<<<1, 1, 0, (cudaStream_t)stream>>>((const volatile uint32_t *)hstop, (uint32_t *)dstop, (uint32_t *)tiles, (volatile uint32_t *)progress, uint32_t(count));
   return cudaGetLastError();
 }
 PM_API int pm_advance_nonce(void *a, void *counter, int k, void *stream) {

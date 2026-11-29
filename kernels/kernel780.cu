@@ -78,6 +78,10 @@ struct Params {
   const uint32_t *key, *target;
   uint32_t *count, *ids;
   int cap;
+  // Stop word (device memory, set by pm_mark before each chunk; null: never stop) and the tile
+  // range [tile0, tile1) of this launch. A stopped launch returns at once; a started one runs to the end.
+  const uint32_t *ctrl;
+  int tile0, tile1;
 };
 
 __device__ Pair g_pairs[65536];
@@ -89,6 +93,11 @@ __device__ __forceinline__ Pair ldpair(const Pair *p) {
   return v;
 }
 __device__ __forceinline__ unsigned sa(const void *p) { return (unsigned)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ uint32_t ldvol(const uint32_t *p) {
+  uint32_t v;
+  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
 #define LDSM(a, r) asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory")
 #define LDS4(a, r0, r1, r2, r3) asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a) : "memory")
 #define PLDSM(pv, a, r) asm volatile("{.reg .pred pp; setp.ne.u32 pp, %5, 0; @pp ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];}" : "+r"(r[0]), "+r"(r[1]), "+r"(r[2]), "+r"(r[3]) : "r"(a), "r"(pv) : "memory")
@@ -111,14 +120,22 @@ __device__ __forceinline__ void body(const Params &p) {
   const uint32_t tidv = threadIdx.x;
   const int lane = tidv & 31, warp = tidv >> 5, wr = warp / (BN / WN), wc = warp % (BN / WN);
   const Pair *pbase = p.pairs;
-  const int tilesN = p.N / BN, tiles = (p.M / BM) * tilesN, S = p.K / 32;
+  const int tilesN = p.N / BN, tiles = min((p.M / BM) * tilesN, p.tile1), S = p.K / 32;
   const unsigned bar = sa(sm + OFF_BAR), stg0 = sa(sm + OFF_STG);
   uint32_t *trace = (uint32_t *)(sm + OFF_TR);
   if (threadIdx.x == 0) {
+    // Stop decision for the whole CTA, made once by thread 0 (shared word next to the mbarrier).
+    const uint32_t stop = p.ctrl ? ldvol(p.ctrl) : 0u;
+    asm volatile("st.shared.u32 [%0], %1;" ::"r"(bar + 8u), "r"(stop) : "memory");
     asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(bar) : "memory");
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   __syncthreads();
+  {
+    uint32_t stop;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(stop) : "r"(bar + 8u) : "memory");
+    if (stop) return;
+  }
   const int lastfrag = p.M / 16 - 1;
   const uint32_t cmask = (lane / 4 == 7) ? 0xffffffffu : 0u;
   // Rebuild roles: q0 own A fragment, q1/q2 own B fragment pairs, q3 extra A row (warps 0 and 5).
@@ -151,7 +168,7 @@ __device__ __forceinline__ void body(const Params &p) {
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(sa(sm + OFF_BA)), "l"(p.basA + size_t(row_ / 16) * 2048), "r"(BASA), "r"(bar) : "memory");
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(sa(sm + OFF_BB)), "l"(p.basB + size_t(col_ / 16) * 2048), "r"(BASB), "r"(bar) : "memory");
   };
-  for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+  for (int tile = blockIdx.x + p.tile0; tile < tiles; tile += gridDim.x) {
     const int bm = tile / tilesN, bn = tile % tilesN, row = bm * BM;
     __syncthreads();
     if (threadIdx.x == 0) issue(tile);
@@ -395,28 +412,32 @@ __global__ __launch_bounds__(128) void reorder_pairs(Pair *pairs, int k) {
 }
 } // namespace K780_NS
 
-// Packed basis (pack_basis_frag) for A and B, packed pair indices for A and B.
-// Covers the first M/160*160 rows; the nonce row is never sampled.
-PM_API int K780_LAUNCH(const void *basA, const void *basB, const void *ia, const void *ib, int m, int n, int k,
-                              const void *key, const void *target, void *count, void *ids, int cap, void *stream) {
-  using namespace K780_NS;
-  if (m % 16 || n % BN || k % 128 || k < 256 || k > 65536) return cudaErrorInvalidValue;
+#define K780_CAT2(a, b) a##b
+#define K780_CAT(a, b) K780_CAT2(a, b)
+namespace K780_NS {
+// Pair offsets of this round (build + bank-conflict-aware reorder) into g_pairs.
+static int prepare_pairs(const void *ia, const void *ib, int k, cudaStream_t s) {
+  Pair *pairs;
+  auto e = cudaGetSymbolAddress((void **)&pairs, g_pairs);
+  if (e) return e;
+  build_pairs<<<(k + 255) / 256, 256, 0, s>>>((const uint32_t *)ia, (const uint32_t *)ib, pairs, k);
+  e = cudaGetLastError();
+  if (e) return e;
+  reorder_pairs<<<(k / 128 + 3) / 4, 128, 0, s>>>(pairs, k);
+  return cudaGetLastError();
+}
+// Mining kernel over tiles [tile0, tile1) on the pairs of the last prepare_pairs.
+static int run(const void *basA, const void *basB, int m, int n, int k, const void *key, const void *target, void *count, void *ids, int cap,
+               const void *ctrl, int tile0, int tile1, cudaStream_t s) {
   Pair *pairs;
   uint32_t *zero;
   auto e = cudaGetSymbolAddress((void **)&pairs, g_pairs);
   if (e) return e;
   e = cudaGetSymbolAddress((void **)&zero, g_zero);
   if (e) return e;
-  auto s = (cudaStream_t)stream;
-  build_pairs<<<(k + 255) / 256, 256, 0, s>>>((const uint32_t *)ia, (const uint32_t *)ib, pairs, k);
-  e = cudaGetLastError();
-  if (e) return e;
-  reorder_pairs<<<(k / 128 + 3) / 4, 128, 0, s>>>(pairs, k);
-  e = cudaGetLastError();
-  if (e) return e;
   const int mm = m / BM * BM;
   Params p{(const uint8_t *)basA, (const uint8_t *)basB, pairs, zero, mm, n, k,
-           (const uint32_t *)key, (const uint32_t *)target, (uint32_t *)count, (uint32_t *)ids, cap};
+           (const uint32_t *)key, (const uint32_t *)target, (uint32_t *)count, (uint32_t *)ids, cap, (const uint32_t *)ctrl, tile0, tile1};
   e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SHARED);
   if (e) return e;
   int dev = 0, sms = 0;
@@ -425,4 +446,30 @@ PM_API int K780_LAUNCH(const void *basA, const void *basB, const void *ia, const
   if (e) return e;
   kernel<<<sms, NT, SHARED, s>>>(p);
   return cudaGetLastError();
+}
+static bool valid(int m, int n, int k) { return !(m % 16 || n % BN || k % 128 || k < 256 || k > 65536); }
+} // namespace K780_NS
+
+// Packed basis (pack_basis_frag) for A and B, packed pair indices for A and B.
+// Covers the first M/160*160 rows; the nonce row is never sampled. One whole round, no stop word.
+PM_API int K780_LAUNCH(const void *basA, const void *basB, const void *ia, const void *ib, int m, int n, int k,
+                              const void *key, const void *target, void *count, void *ids, int cap, void *stream) {
+  using namespace K780_NS;
+  if (!valid(m, n, k)) return cudaErrorInvalidValue;
+  auto s = (cudaStream_t)stream;
+  if (auto e = prepare_pairs(ia, ib, k, s)) return e;
+  return run(basA, basB, m, n, k, key, target, count, ids, cap, nullptr, 0, 1 << 30, s);
+}
+// Chunked rounds: _pairs once per round, then _chunk for consecutive tile ranges (tiles are numbered
+// row-major over (m/160) x (n/256)). ctrl: stop word, read at the start of every chunk.
+PM_API int K780_CAT(K780_LAUNCH, _pairs)(const void *ia, const void *ib, int k, void *stream) {
+  using namespace K780_NS;
+  if (!valid(16, BN, k)) return cudaErrorInvalidValue;
+  return prepare_pairs(ia, ib, k, (cudaStream_t)stream);
+}
+PM_API int K780_CAT(K780_LAUNCH, _chunk)(const void *basA, const void *basB, int m, int n, int k, const void *key, const void *target, void *count,
+                                         void *ids, int cap, const void *ctrl, int tile0, int tile1, void *stream) {
+  using namespace K780_NS;
+  if (!valid(m, n, k) || tile0 < 0 || tile1 < tile0) return cudaErrorInvalidValue;
+  return run(basA, basB, m, n, k, key, target, count, ids, cap, ctrl, tile0, tile1, (cudaStream_t)stream);
 }

@@ -1,6 +1,6 @@
 [package]
 name = "blackwell_pearl_miner"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "ISC"
 description = "PearlHash pool miner for NVIDIA Blackwell GPUs (compute capability 12.0)"

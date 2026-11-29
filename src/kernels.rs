@@ -16,6 +16,10 @@ type C = *const c_void;
 static LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pearlkernels.bin"));
 
 pub type K780Fn = unsafe extern "C" fn(C, C, C, C, c_int, c_int, c_int, C, C, P, P, c_int, P) -> c_int;
+/// Chunked kernel 780: pairs of the round (ia, ib, k, stream), then tile ranges
+/// (basA, basB, m, n, k, key, bound, count, hits, cap, stop word, tile0, tile1, stream).
+pub type K780PairsFn = unsafe extern "C" fn(C, C, c_int, P) -> c_int;
+pub type K780ChunkFn = unsafe extern "C" fn(C, C, c_int, c_int, c_int, C, C, P, P, c_int, C, c_int, c_int, P) -> c_int;
 
 /// FNV-1a hash of the embedded library: identifies the build in the tuning cache.
 pub fn library_hash() -> String {
@@ -39,9 +43,13 @@ pub fn selected() -> usize {
 
 pub struct Kernels {
     pub k780_variants: Vec<K780Fn>,
+    pub k780_pairs: Vec<K780PairsFn>,
+    pub k780_chunk: Vec<K780ChunkFn>,
     pub k448: unsafe extern "C" fn(C, C, C, C, P, P, c_int, P) -> c_int,
     pub merkle_init: unsafe extern "C" fn(C, P, c_int, P) -> c_int,
     pub merkle_root: unsafe extern "C" fn(C, C, C, P, c_int, P) -> c_int,
+    /// (host stop, device stop, tiles, progress, tile count, stream)
+    pub mark: unsafe extern "C" fn(C, P, P, P, c_int, P) -> c_int,
     pub advance_nonce: unsafe extern "C" fn(P, P, c_int, P) -> c_int,
     pub build_indices: unsafe extern "C" fn(C, P, P, c_int, P) -> c_int,
     pub pack_basis: unsafe extern "C" fn(C, P, P) -> c_int,
@@ -64,9 +72,12 @@ impl Kernels {
         let h = &lib;
         let k = Kernels {
             k780_variants: (0..VARIANTS.len()).map(|i| sym(h, &format!("pm_k780_launch_{i}"))).collect::<Result<_>>()?,
+            k780_pairs: (0..VARIANTS.len()).map(|i| sym(h, &format!("pm_k780_launch_{i}_pairs"))).collect::<Result<_>>()?,
+            k780_chunk: (0..VARIANTS.len()).map(|i| sym(h, &format!("pm_k780_launch_{i}_chunk"))).collect::<Result<_>>()?,
             k448: sym(h, "pm_k448_launch")?,
             merkle_init: sym(h, "pm_merkle_init")?,
             merkle_root: sym(h, "pm_merkle_root")?,
+            mark: sym(h, "pm_mark")?,
             advance_nonce: sym(h, "pm_advance_nonce")?,
             build_indices: sym(h, "pm_build_indices")?,
             pack_basis: sym(h, "pm_pack_basis")?,
@@ -80,8 +91,11 @@ impl Kernels {
     }
 
     /// The selected kernel 780 variant.
-    pub fn k780(&self) -> K780Fn {
-        self.k780_variants[selected()]
+    pub fn k780_pairs(&self) -> K780PairsFn {
+        self.k780_pairs[selected()]
+    }
+    pub fn k780_chunk(&self) -> K780ChunkFn {
+        self.k780_chunk[selected()]
     }
 }
 

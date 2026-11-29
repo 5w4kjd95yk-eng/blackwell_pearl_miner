@@ -34,6 +34,10 @@ impl Profile {
         }
         Ok(Profile { kernel, k })
     }
+    /// Tiles of kernel 780 per round (160 x 256 each, row-major).
+    pub fn tiles(&self) -> usize {
+        (M / 160) * (N / 256)
+    }
     pub fn variant(&self) -> i32 {
         match self.kernel {
             Kernel::K780 => 780,

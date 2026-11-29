@@ -19,6 +19,8 @@ const CU_STREAM_NON_BLOCKING: c_uint = 1;
 const CU_EVENT_BLOCKING_SYNC: c_uint = 1;
 const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 2;
+const CUDA_ERROR_NOT_READY: CUresult = 600;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
@@ -38,6 +40,9 @@ extern "C" {
     fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
     fn cuMemHostAlloc(p: *mut *mut c_void, bytes: usize, flags: c_uint) -> CUresult;
     fn cuMemFreeHost(p: *mut c_void) -> CUresult;
+    fn cuMemHostGetDevicePointer_v2(d: *mut CUdeviceptr, p: *mut c_void, flags: c_uint) -> CUresult;
+    fn cuEventQuery(e: CUevent) -> CUresult;
+    fn cuCtxGetDevice(dev: *mut CUdevice) -> CUresult;
     fn cuMemsetD8_v2(p: CUdeviceptr, v: u8, n: usize) -> CUresult;
     fn cuMemsetD8Async(p: CUdeviceptr, v: u8, n: usize, s: CUstream) -> CUresult;
     fn cuMemcpyHtoD_v2(dst: CUdeviceptr, src: *const c_void, n: usize) -> CUresult;
@@ -194,6 +199,58 @@ impl Drop for HostBuf {
     }
 }
 
+/// Pinned host words that kernels read and write directly (control flags, progress counters).
+pub struct MappedWords {
+    host: *mut u32,
+    pub dev: CUdeviceptr,
+    words: usize,
+}
+unsafe impl Send for MappedWords {}
+impl MappedWords {
+    pub fn new(words: usize) -> Result<Self> {
+        let mut p = std::ptr::null_mut();
+        check(unsafe { cuMemHostAlloc(&mut p, words * 4, CU_MEMHOSTALLOC_DEVICEMAP) }, "cuMemHostAlloc(mapped)")?;
+        let mut dev = 0;
+        let rc = unsafe { cuMemHostGetDevicePointer_v2(&mut dev, p, 0) };
+        if rc != 0 {
+            unsafe { cuMemFreeHost(p) };
+            check(rc, "cuMemHostGetDevicePointer")?;
+        }
+        let m = MappedWords { host: p.cast(), dev, words };
+        for i in 0..words {
+            m.set(i, 0);
+        }
+        Ok(m)
+    }
+    pub fn get(&self, i: usize) -> u32 {
+        assert!(i < self.words);
+        unsafe { std::ptr::read_volatile(self.host.add(i)) }
+    }
+    pub fn set(&self, i: usize, v: u32) {
+        assert!(i < self.words);
+        unsafe { std::ptr::write_volatile(self.host.add(i), v) };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn p(&self, i: usize) -> *mut c_void {
+        assert!(i < self.words);
+        (self.dev + 4 * i as u64) as *mut c_void
+    }
+}
+impl Drop for MappedWords {
+    fn drop(&mut self) {
+        unsafe { cuMemFreeHost(self.host.cast()) };
+    }
+}
+
+/// SM count of the current context's device.
+pub fn current_sms() -> Result<i32> {
+    let mut dev = 0;
+    check(unsafe { cuCtxGetDevice(&mut dev) }, "cuCtxGetDevice")?;
+    let mut v = 0;
+    check(unsafe { cuDeviceGetAttribute(&mut v, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) }, "cuDeviceGetAttribute")?;
+    Ok(v)
+}
+
 pub struct Stream(pub CUstream);
 unsafe impl Send for Stream {}
 impl Stream {
@@ -286,6 +343,14 @@ impl Event {
     }
     pub fn sync(&self) -> Result<()> {
         check(unsafe { cuEventSynchronize(self.0) }, "cuEventSynchronize")
+    }
+    /// True when all work before the event has completed.
+    pub fn done(&self) -> Result<bool> {
+        match unsafe { cuEventQuery(self.0) } {
+            0 => Ok(true),
+            CUDA_ERROR_NOT_READY => Ok(false),
+            rc => check(rc, "cuEventQuery").map(|_| false),
+        }
     }
 }
 impl Drop for Event {

@@ -323,37 +323,68 @@ fn mining_loop(
         let key = job.key;
         let ctx = Arc::new(ProofContext { cache: ProofCache::new(profile, heap, key, root_b)?, job });
         let (free, total) = memory_info()?;
-        log.event("mining", json!({"job_id":generation.job.job_id,"m":M,"n":N,"k":profile.k,"rank":128,"variant":profile.variant(),
+        log.event("mining", json!({"job_id":generation.job.job_id,"m":M,"n":N,"k":profile.k,"rank":128,"variant":profile.variant(),"chunks":engine.chunks(),
             "sampling":format!("{}x16",profile.sampling_rows()),"counted_macs_per_round":profile.macs_per_round(),
             "async_depth":depth,"job_setup_ms":setup.elapsed().as_secs_f64()*1000.0,"gpu_memory_mib":(total-free)>>20,
             "raw_target":format!("{:064x}",generation.job.raw_target),"verification_nbits":ctx.job.bits,"nonce_start":hex(&nonce.to_be_bytes())}));
         clock.reset();
         let current = |g: &Generation| state.job().map(|c| c.number == g.number).unwrap_or(false);
+        let launchable = |st: &Stats| current(&generation) && !stop() && !yielding() && !time_up(st);
+        // Nothing is in flight here: clear a stop request of the previous job.
+        engine.stop(false);
         let mut pending = VecDeque::new();
         for slot in 0..depth {
-            if !current(&generation) || stop() || yielding() || time_up(st) {
+            if !launchable(st) {
                 break;
             }
             engine.launch(slot)?;
             pending.push_back(slot);
         }
+        let mut progress = engine.progress();
         while let Some(slot) = pending.pop_front() {
             check()?;
+            // Wait for the round. Stop the rounds in flight early (within one chunk) when their work is no
+            // longer wanted: a priority program needs the GPU, a new block made them stale, or shutdown.
+            // Kernel 780 reports every started chunk: that feeds the contention probe.
+            let mut checked = Instant::now();
+            while !engine.ready(slot)? {
+                if !engine.stopped() && (yielding() || stop() || time_up(st) || !state.submittable(&generation)) {
+                    engine.stop(true);
+                }
+                let now = engine.progress();
+                if now != progress {
+                    progress = now;
+                    if !engine.stopped() {
+                        clock.done(priority);
+                    }
+                }
+                if checked.elapsed() > Duration::from_millis(50) {
+                    check()?;
+                    checked = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
             let snap = engine.collect(slot)?;
-            clock.done(priority);
+            if profile.kernel == Kernel::K448 {
+                clock.done(priority);
+            }
             st.rounds += 1;
-            st.macs += profile.macs_per_round();
-            if current(&generation) && !stop() && !yielding() && !time_up(st) {
+            st.macs += profile.macs_per_round() * snap.done;
+            if !engine.stopped() && launchable(st) {
                 engine.launch(slot)?;
                 pending.push_back(slot);
             }
             // Feed the GPU before queuing CPU work.
             deliver(&generation, &ctx, snap, st)?;
-            if pending.is_empty() && yielding() {
-                wait_for_gpu(st)?;
+            if pending.is_empty() && (yielding() || engine.stopped()) {
+                if yielding() {
+                    wait_for_gpu(st)?;
+                }
+                engine.stop(false);
                 clock.reset();
+                progress = engine.progress();
                 for slot in 0..depth {
-                    if !current(&generation) || stop() || yielding() || time_up(st) {
+                    if !launchable(st) {
                         break;
                     }
                     engine.launch(slot)?;

@@ -150,7 +150,8 @@ Differences to Linux:
 ```
 
 `--self-test` mines a fixed job offline, verifies the resulting proofs for every kernel profile
-and checks that every kernel 780 variant reports exactly the default variant's hits.
+and checks that every kernel 780 variant reports exactly the default variant's hits, and that
+rounds split into chunks (see below) report the same hits as rounds in one launch.
 
 | Option | Meaning |
 |---|---|
@@ -169,8 +170,8 @@ and checks that every kernel 780 variant reports exactly the default variant's h
 | `--kernel-variant NAME` | Use this kernel variant without tuning |
 | `--tune-only` | Run the kernel tuning (or show its stored result) and exit |
 
-`--help` lists all options. Stop the miner with Ctrl+C; it finishes the rounds in flight and
-waits for outstanding pool acknowledgements. A second Ctrl+C exits immediately.
+`--help` lists all options. Stop the miner with Ctrl+C; it stops the rounds in flight (kernel 780:
+after the running chunk) and waits for outstanding pool acknowledgements. A second Ctrl+C exits immediately.
 
 ### Pool connection and unattended operation
 
@@ -223,8 +224,13 @@ waits for outstanding pool acknowledgements. A second Ctrl+C exits immediately.
 ### Kernel profiles
 
 * **Kernel 780** (default) works on packed rank-128 noise factors and needs about 0.5 GiB of GPU
-  memory. It uses K = 65536, or K = 16384 with `--priority` or `--background` (shorter rounds). Long-K proofs are
-  only accepted by pools that negotiate gzip-compressed proofs.
+  memory. It uses K = 65536. Long-K proofs are only accepted by pools that negotiate gzip-compressed proofs.
+  A round runs as about 20 consecutive launches (chunks) of 16 waves of CTAs, one per SM. Before
+  each chunk a one-thread kernel reads a stop flag from mapped host memory; when it is set, the
+  remaining chunks return at once. The miner sets it when a new block makes the round stale, a
+  priority program needs the GPU, or on shutdown, so a round ends within one chunk (about 20 ms)
+  instead of up to 0.4 s. Hits of the chunks that ran stay valid. The chunks cost about 0.05 %
+  throughput; `BPM_CHUNK_WAVES=N` sets the chunk size (0: one launch per round).
   Each round, the K columns inside every 128-column block are reordered to avoid shared-memory bank conflicts
   in the operand rebuild (bit-identical results, about +1 % at a fixed power limit).
 * **Kernel 448** works on dense prepared operands with K = 4096 and needs about 0.8 GiB. If the
@@ -280,11 +286,15 @@ example an inference server that keeps its model in GPU memory. While a process 
 file, or started by it, computes on the GPU, the miner pauses; it resumes after
 `--priority-resume-delay` seconds without GPU activity (default 10).
 
-GPU activity is detected when the miner's own rounds slow down by more than
+GPU activity is detected when the miner's own rounds (kernel 780: the chunks of a round) slow down by more than
 `--priority-slowdown` percent (default 20) while a priority process is using CPU time, or when
 NVML reports at least `--priority-util` percent SM utilisation (default 5) for a priority
 process. CPU load alone never pauses mining. No special privileges are required; processes of
 other users are matched by their command line.
+
+On detection the miner stops its rounds in flight after the running chunk, so the GPU is free
+about 0.1 s after the priority program starts computing (measured with an LLM server on an
+RTX PRO 4500 Blackwell; it was about 0.35 s when the rounds ran to the end).
 
 `--background` applies the same rules to every other process with a GPU context, without
 naming it: the miner runs only while nobody else computes on the GPU. Processes that merely

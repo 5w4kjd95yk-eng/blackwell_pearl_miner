@@ -173,7 +173,41 @@ fn self_test_proofs(device: i32) -> Result<()> {
         }
         ensure!(verified > 0, "kernel {} K={} produced no hits", p.variant(), p.k);
         println!("kernel {} K={}: {verified} proofs verified", p.variant(), p.k);
+        if p.kernel == Kernel::K780 {
+            chunk_test(p, &job)?;
+        }
     }
+    Ok(())
+}
+
+/// Kernel 780 in chunks of 1 and 7 waves finds exactly the hits of one launch per round (same nonce),
+/// and a stop request ends a round early with a subset of them.
+fn chunk_test(p: Profile, job: &MiningJob) -> Result<()> {
+    let round = |waves: usize, stop_after: Option<u32>| -> Result<(Vec<u32>, f64)> {
+        let mut e = engine::Engine::with_chunks(p, 2, 65536, waves)?;
+        e.set_job(job, 7)?;
+        let start = e.progress();
+        e.launch(0)?;
+        if let Some(n) = stop_after {
+            while e.progress().wrapping_sub(start) < n && !e.ready(0)? {
+                std::thread::yield_now();
+            }
+            e.stop(true);
+        }
+        let s = e.collect(0)?;
+        e.stop(false);
+        let mut g = s.groups;
+        g.sort_unstable();
+        Ok((g, s.done))
+    };
+    let (whole, d0) = round(0, None)?;
+    for waves in [1, 7] {
+        let (g, d) = round(waves, None)?;
+        ensure!(g == whole && d == 1.0 && d0 == 1.0, "K={}: {waves}-wave chunks differ from one launch ({} vs {} hits, done {d})", p.k, g.len(), whole.len());
+    }
+    let (part, d) = round(7, Some(2))?;
+    ensure!(d > 0.0 && d < 1.0 && part.iter().all(|x| whole.binary_search(x).is_ok()), "K={}: stopped round wrong (done {d})", p.k);
+    println!("kernel 780 K={}: chunked rounds agree ({} hits); stop after 2 chunks ran {:.1} % of the round", p.k, whole.len(), d * 100.0);
     Ok(())
 }
 
@@ -239,10 +273,9 @@ fn main() -> Result<()> {
         Some(v) => bail!("unsupported --variant {v} (780 or 448)"),
     };
     let default_profile = cli.variant.is_none() && cli.k.is_none();
+    // Kernel 780 hands the GPU over within one chunk of a round, so the long K suits priority programs too.
     let k = cli.k.unwrap_or(match kernel {
         Kernel::K448 => 4096,
-        // Shorter rounds hand the GPU over faster to priority programs.
-        Kernel::K780 if !cli.priority.is_empty() || cli.background => 16384,
         Kernel::K780 => 65536,
     });
     let profile = Profile::new(kernel, k)?;
