@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <cstdint>
+#include <cstring>
 #include "gemm/pow_utils.hpp"
 
 namespace k448 {
@@ -28,8 +29,19 @@ struct Maps {
 };
 static thread_local Maps maps;
 
+// MSVC rejects over-aligned by-value parameters (C2719). Keep the descriptor
+// bytes ordinarily aligned in the host launch stub and 128-byte aligned in the
+// device parameter buffer, where TMA reads them. Host/device sizes must match.
+struct TensorMapParam {
+#if !defined(_WIN32) || defined(__CUDA_ARCH__)
+  alignas(128)
+#endif
+  cuuint64_t opaque[CU_TENSOR_MAP_NUM_QWORDS];
+};
+static_assert(sizeof(TensorMapParam) == sizeof(CUtensorMap));
+
 __device__ __forceinline__ unsigned address(const void *p) { return (unsigned)__cvta_generic_to_shared(p); }
-__device__ __forceinline__ void copy_tile(int8_t *sa, int8_t *sb, const CUtensorMap *ma, const CUtensorMap *mb, int row, int col, int k, unsigned bar) {
+__device__ __forceinline__ void copy_tile(int8_t *sa, int8_t *sb, const TensorMapParam *ma, const TensorMapParam *mb, int row, int col, int k, unsigned bar) {
   if (threadIdx.x == 0) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bar), "r"(SB) : "memory");
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%3,%4}], [%2];" ::"r"(address(sa)), "l"(ma), "r"(bar), "r"(k * 4), "r"(row / 16) : "memory");
@@ -38,7 +50,7 @@ __device__ __forceinline__ void copy_tile(int8_t *sa, int8_t *sb, const CUtensor
 }
 
 __global__ __launch_bounds__(NT) void kernel(const uint32_t *__restrict__ key, const uint32_t *__restrict__ target, uint32_t *count, uint32_t *ids, int capacity,
-                                             const __grid_constant__ CUtensorMap ma, const __grid_constant__ CUtensorMap mb) {
+                                             const __grid_constant__ TensorMapParam ma, const __grid_constant__ TensorMapParam mb) {
   extern __shared__ __align__(1024) int8_t smem[];
   for (int logical = blockIdx.x; logical < ((32768 + BM - 1) / BM) * (32768 / BN); logical += gridDim.x) {
     auto *trace = (uint32_t *)(smem + SB * STAGES);
@@ -173,6 +185,9 @@ PM_API int pm_k448_launch(const void *a, const void *b, const void *key, const v
   cudaGetDevice(&dev);
   e = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
   if (e) return e;
-  kernel<<<sms, NT, SHARED, (cudaStream_t)stream>>>((const uint32_t *)key, (const uint32_t *)target, (uint32_t *)count, (uint32_t *)ids, capacity, maps.a, maps.b);
+  TensorMapParam ma, mb;
+  std::memcpy(&ma, &maps.a, sizeof(ma));
+  std::memcpy(&mb, &maps.b, sizeof(mb));
+  kernel<<<sms, NT, SHARED, (cudaStream_t)stream>>>((const uint32_t *)key, (const uint32_t *)target, (uint32_t *)count, (uint32_t *)ids, capacity, ma, mb);
   return cudaGetLastError();
 }
