@@ -275,6 +275,8 @@ impl Engine {
         }
         end.record(&self.stream)?;
         self.stream.copy_d2h(slot.host.ptr, slot.result.ptr, (self.capacity + 2) * 4)?;
+        // Avoid a CPU busy wait on WSL drivers; CUDA events still measure only GPU work.
+        while !end.done()? { std::thread::sleep(std::time::Duration::from_millis(1)); }
         self.stream.sync()?;
         let ms = end.since(&start)?;
         let raw = slot.host.slice();

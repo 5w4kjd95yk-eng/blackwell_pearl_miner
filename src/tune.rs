@@ -194,6 +194,15 @@ pub fn measure(
             bail!("interrupted");
         }
         e.launch(0)?;
+        // Some WSL drivers spin in event synchronization even with BLOCKING_SYNC.
+        // Poll the preparation round too, so CPU heat does not bias GPU timings.
+        while !e.ready(0)? {
+            if stop() {
+                e.stop(true);
+                bail!("interrupted");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         e.collect(0)?;
         // A kernel runs at the clock its predecessor left behind (power and temperature): a fixed
         // order would favour whatever follows a slow variant, so the order is shuffled every round.
