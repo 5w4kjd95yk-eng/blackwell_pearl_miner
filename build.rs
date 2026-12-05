@@ -11,7 +11,7 @@ struct Variant {
     knobs: Vec<(String, i32)>,
 }
 
-const KNOBS: [&str; 10] = ["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "PL", "MID"];
+const KNOBS: [&str; 11] = ["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "PL", "MID", "LOOKAHEAD"];
 
 fn parse_variants(text: &str) -> Vec<Variant> {
     let mut out: Vec<Variant> = Vec::new();
@@ -37,7 +37,7 @@ fn parse_variants(text: &str) -> Vec<Variant> {
             .map(|kv| {
                 let (k, v) = kv.split_once('=').unwrap_or_else(|| bad("knob must be KNOB=VALUE"));
                 if !KNOBS.contains(&k) {
-                    bad("unknown knob (P0..P7, PL, MID)");
+                    bad("unknown knob (P0..P7, PL, MID, LOOKAHEAD)");
                 }
                 (k.to_string(), v.parse().unwrap_or_else(|_| bad("knob value must be an integer")))
             })

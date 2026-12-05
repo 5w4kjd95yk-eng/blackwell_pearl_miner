@@ -247,6 +247,10 @@ an RTX PRO 4500 Blackwell). Started with `--tune`, it checks every variant again
 random order, and mines with the fastest. Another variant replaces the default only if it is
 faster by more than twice its measuring error and by at least 0.05 %.
 
+Kernel 780 includes a `look3` variant that keeps one fewer pair-index value live in the
+inner loop. Use `--tune` to compare it with the other variants on your GPU, or select it
+with `--kernel-variant look3`. The original `u6` variant remains available.
+
 The result is stored in `~/.cache/bpm/tune.json` (Windows: `%LOCALAPPDATA%\bpm\tune.json`) per
 GPU model, driver, build, K and power limit and reused on later starts without `--tune` as
 long as these stay the same; otherwise the default is used again. `--tune` measures again, `--no-tune` ignores a stored result,

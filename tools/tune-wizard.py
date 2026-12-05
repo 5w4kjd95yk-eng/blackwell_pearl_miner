@@ -4,7 +4,7 @@
 
 The miner itself times the kernel variants compiled into it (kernels/variants.txt) with --tune.
 This wizard goes further: it searches new placements of the kernel's operand stores and loads
-(knobs K780_P0..P7, PL, MID in kernels/kernel780.cu) and ptxas optimisation levels on your GPU,
+(knobs K780_P0..P7, PL, MID, LOOKAHEAD in kernels/kernel780.cu) and ptxas optimisation levels on your GPU,
 compiles each candidate, checks that it computes exactly what the default kernel computes and
 measures it against the default. At the end it can add the best result to your local build and
 prepares a GitHub issue so the result can go into the variant list for everyone.
@@ -33,8 +33,8 @@ from pathlib import Path
 
 REPO_URL = "https://github.com/pushsoftnow/blackwell_pearl_miner"
 ROOT = Path(__file__).resolve().parent.parent
-KNOBS = ["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "PL", "MID"]
-DEFAULT = {"P0": 5, "P1": 10, "P2": 12, "P3": 14, "P4": 25, "P5": 27, "P6": 29, "P7": 31, "PL": 20, "MID": 1}
+KNOBS = ["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "PL", "MID", "LOOKAHEAD"]
+DEFAULT = {"P0": 5, "P1": 10, "P2": 12, "P3": 14, "P4": 25, "P5": 27, "P6": 29, "P7": 31, "PL": 20, "MID": 1, "LOOKAHEAD": 4}
 POSITIONS = 35  # MMA indices 0..34 of a K32 step
 PTXAS_LEVELS = [("-O0",), ("-O1",), ("-O2",), ("-O3",), ()]  # () = nvcc's default
 MODES = {
@@ -202,7 +202,7 @@ def constraints_ok(c):
     """Same order rules as the static_asserts of kernels/kernel780.cu."""
     p = c
     return (0 <= p["P0"] < p["P1"] and p["P2"] >= 10 and p["P4"] >= 20 and p["P1"] <= p["P4"] <= p["P6"]
-            and p["P2"] <= p["P3"] <= p["P5"] <= p["P7"] < POSITIONS and 0 <= p["PL"] < POSITIONS and p["MID"] in (0, 1))
+            and p["P2"] <= p["P3"] <= p["P5"] <= p["P7"] < POSITIONS and 0 <= p["PL"] < POSITIONS and p["MID"] in (0, 1) and p["LOOKAHEAD"] in (3, 4))
 
 
 def key_of(knobs, ptxas):
@@ -235,7 +235,9 @@ def mutate(knobs, rng):
     c = dict(knobs)
     for _ in range(rng.choice([1, 1, 1, 2, 2, 3])):
         k = rng.choice(KNOBS)
-        if k == "MID":
+        if k == "LOOKAHEAD":
+            c[k] = 7 - c[k]
+        elif k == "MID":
             c[k] ^= 1
         elif rng.random() < 0.15:
             c[k] = rng.randrange(POSITIONS)

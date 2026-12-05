@@ -4,7 +4,7 @@
 # Format: NAME PTXAS-OPTIONS [KNOB=VALUE ...]
 #   NAME           unique, letters/digits/-/_/. (shown in the log and stored in the tuning cache)
 #   PTXAS-OPTIONS  comma-separated options for ptxas, e.g. -O1 or -O3,-maxrregcount=255
-#   KNOB=VALUE     K780_<KNOB> placement knob of kernels/kernel780.cu (P0..P7, PL, MID)
+#   KNOB=VALUE     K780_<KNOB> placement/lookahead knob of kernels/kernel780.cu (P0..P7, PL, MID, LOOKAHEAD)
 # The first line is the default (used unless --tune found a faster one). Results of tools/tune-wizard.py are added
 # below with their origin.
 
@@ -20,3 +20,6 @@ w5q21     -O1  PL=21
 u10       -O1  P0=8 PL=24
 # Placement of the previous kernel (1b51df4) in the current source layout.
 p1b51     -O1  P0=8 PL=0 MID=0
+
+# Three-step pair lookahead reduces live index state.
+look3     -O1 LOOKAHEAD=3

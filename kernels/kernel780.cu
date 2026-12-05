@@ -46,6 +46,11 @@
 #ifndef K780_MID
 #define K780_MID 1
 #endif
+// Three-step lookahead reduces live pair registers; four preserves the original schedule.
+#ifndef K780_LOOKAHEAD
+#define K780_LOOKAHEAD 4
+#endif
+static_assert(K780_LOOKAHEAD == 3 || K780_LOOKAHEAD == 4);
 // Every variant of the library gets its own namespace and launch symbol.
 #ifndef K780_NS
 #define K780_NS k780
@@ -224,7 +229,11 @@ __device__ __forceinline__ void body(const Params &p) {
     Pair prC = __ldg(pbase + 32 + lane);
     ldsm2(prC, 0, 0);
     ldsm2(prC, 1, 1);
+#if K780_LOOKAHEAD == 3
+    Pair prN = __ldg(pbase + 64 + lane), prL = prN;
+#else
     Pair prN = __ldg(pbase + 64 + lane), prNN = __ldg(pbase + ((S > 3 ? 96 : 0) + lane)), prL = prNN;
+#endif
     asm volatile("bar.sync 0;" ::: "memory");
 #pragma unroll
     for (int k = 0; k < MI; ++k) LDS4(stg0 + aoff[k], af[0][k][0], af[0][k][1], af[0][k][2], af[0][k][3]);
@@ -248,15 +257,19 @@ __device__ __forceinline__ void body(const Params &p) {
           if (pp == P4) { sts2(nxt, 2, 0, s + 1, corr); bf[2][0] = ov[0]; bf[2][1] = ov[2]; bf[3][0] = ov[1]; bf[3][1] = ov[3]; }
           if (pp == P5) { sts2(nxt, 3, 1, s + 1, corr); af[O][MI - 1][0] = ov[0]; af[O][MI - 1][1] = ov[1]; af[O][MI - 1][2] = ov[2]; af[O][MI - 1][3] = ov[3]; }
         }
-        if (pp == PL) prL = ldp((s + 4) & (S - 1));
+        if (pp == PL) prL = ldp((s + K780_LOOKAHEAD) & (S - 1));
         if (doIssue) {
           if (pp == P6) ldsm2(prN, 0, 0);
           if (pp == P7) ldsm2(prN, 1, 1);
         }
       }
       prC = prN;
+#if K780_LOOKAHEAD == 3
+      prN = prL;
+#else
       prN = prNN;
       prNN = prL;
+#endif
       asm volatile("bar.sync 0;" ::: "memory");
       // Deferred column 7 with the current A set; loads of the next stage.
 #pragma unroll
