@@ -42,6 +42,7 @@ pub struct Engine {
     pub profile: Profile,
     pub capacity: usize,
     support: &'static Kernels,
+    candidate: Option<crate::kernels::Candidate>,
     stream: Stream,
     ops: Operands,
     key: DevBuf,
@@ -112,6 +113,7 @@ impl Engine {
             profile,
             capacity,
             support,
+            candidate: None,
             stream: Stream::new()?,
             ops,
             key: DevBuf::new(32)?,
@@ -133,6 +135,15 @@ impl Engine {
             sequence: 0,
             cert: 3,
         })
+    }
+
+    /// Select an external kernel before capturing a job. The library stays loaded process-wide.
+    pub fn use_candidate(&mut self, candidate: crate::kernels::Candidate) -> Result<()> {
+        ensure!(self.profile.kernel == Kernel::K780, "candidate requires kernel 780");
+        ensure!(candidate.profile == self.profile.variant(), "candidate profile {} differs from requested {}", candidate.profile, self.profile.variant());
+        ensure!(self.slots.iter().all(|s| s.graph.is_none() && !s.pending), "select candidate before set_job");
+        self.candidate = Some(candidate);
+        Ok(())
     }
 
     fn s(&self) -> *mut c_void {
@@ -202,11 +213,13 @@ impl Engine {
         unsafe {
             match &self.ops {
                 Operands::Lean { packed_a, packed_b, packed_ia, packed_ib, .. } => {
-                    rc((sp.k780_pairs())(packed_ia.p(), packed_ib.p(), k, s), "kernel 780 pairs")?;
+                    let pairs = self.candidate.map(|c| c.pairs).unwrap_or_else(|| sp.k780_pairs());
+                    let chunk = self.candidate.map(|c| c.chunk).unwrap_or_else(|| sp.k780_chunk());
+                    rc(pairs(packed_ia.p(), packed_ib.p(), k, s), "kernel 780 pairs")?;
                     for &(t0, t1) in &self.chunks {
                         rc((sp.mark)(self.ctl.p(0), self.dstop.p(), tiles, self.ctl.p(1), t1 - t0, s), "chunk mark")?;
                         rc(
-                            (sp.k780_chunk())(packed_a.p(), packed_b.p(), M as i32, N as i32, k, self.key_a.p(), self.target.p(), count, ids,
+                            chunk(packed_a.p(), packed_b.p(), M as i32, N as i32, k, self.key_a.p(), self.target.p(), count, ids,
                                 self.capacity as i32, self.dstop.p(), t0, t1, s),
                             "kernel 780",
                         )?;

@@ -109,6 +109,34 @@ pub fn load_candidate(path: &std::path::Path) -> Result<K780Fn> {
     Ok(f)
 }
 
+/// Complete external kernel interface, including the production chunked launch path.
+#[derive(Clone, Copy)]
+pub struct Candidate {
+    pub profile: c_int,
+    pub launch: K780Fn,
+    pub pairs: K780PairsFn,
+    pub chunk: K780ChunkFn,
+}
+
+pub fn load_full_candidate(path: &std::path::Path) -> Result<Candidate> {
+    let bytes = std::fs::read(path)?;
+    let tag = format!("candidate-full-{:016x}", bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)));
+    let lib = Lib::open_bytes(&bytes, &tag)?;
+    let profile = match lib.sym::<unsafe extern "C" fn() -> c_int>("pm_kernel_profile") {
+        Ok(f) => unsafe { f() },
+        Err(_) => 780,
+    };
+    anyhow::ensure!(profile == 780, "unsupported candidate profile {profile}");
+    let candidate = Candidate {
+        profile,
+        launch: sym(&lib, "pm_k780_launch")?,
+        pairs: sym(&lib, "pm_k780_launch_pairs")?,
+        chunk: sym(&lib, "pm_k780_launch_chunk")?,
+    };
+    lib.leak();
+    Ok(candidate)
+}
+
 static CELL: std::sync::OnceLock<std::result::Result<Kernels, String>> = std::sync::OnceLock::new();
 
 /// The process-wide kernel library (loaded once).

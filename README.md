@@ -305,6 +305,20 @@ naming it: the miner runs only while nobody else computes on the GPU. Processes 
 hold GPU memory (an idle inference server, a desktop) do not pause mining. The three
 `--priority-*` options tune this mode as well.
 
+### Offline throughput benchmark
+
+Measure complete GPU rounds, including preparation and readback, without a pool:
+
+```bash
+./target/release/bpm --benchmark --seconds 600 --benchmark-warmup-seconds 120 --k 65536
+./target/release/bpm --benchmark --seconds 600 --kernel-variant look3
+```
+
+The warm-up is excluded from the final JSON `TMAC_wall_s` result. The benchmark uses a
+fixed job with a zero hit bound, so it measures the GPU engine without CPU proof or network
+work. Temperature protection remains active; Ctrl+C stops and drains the rounds in flight.
+It ignores the tuning cache: select a built-in variant explicitly for comparisons.
+
 ## Tests
 
 ```bash

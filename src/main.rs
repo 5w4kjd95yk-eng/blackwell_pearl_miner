@@ -1,5 +1,7 @@
 //! PearlHash pool miner for NVIDIA Blackwell GPUs (compute capability 12.0).
 mod console;
+mod candidate_check;
+mod benchmark;
 mod cuda;
 mod engine;
 mod fp8test;
@@ -28,6 +30,18 @@ use zk_pow::api::proof::IncompleteBlockHeader;
 #[derive(Parser)]
 #[command(name = "bpm", version, about = "PearlHash pool miner for NVIDIA Blackwell GPUs (compute capability 12.0)")]
 struct Cli {
+    /// Offline full-round throughput measurement (requires --seconds)
+    #[arg(long, conflicts_with_all = ["self_test", "test_fp8", "tune_only", "tune", "pool", "tune_candidate", "validate_candidate"])]
+    benchmark: bool,
+    /// Warm-up excluded from offline benchmark measurements
+    #[arg(long, default_value_t = 120.0, requires = "benchmark")]
+    benchmark_warmup_seconds: f64,
+    /// Full external kernel interface to benchmark
+    #[arg(long, hide = true, requires = "benchmark", conflicts_with = "kernel_variant")]
+    benchmark_library: Option<PathBuf>,
+    /// Validate an external kernel across keys, K values, chunks, stops, overflow and proofs
+    #[arg(long, hide = true, conflicts_with_all = ["self_test", "test_fp8", "tune_candidate", "pool"])]
+    validate_candidate: Option<PathBuf>,
     /// Pearl Stratum endpoint: HOST:PORT, stratum+tcp://HOST:PORT or stratum+ssl://HOST:PORT (TLS).
     /// Repeat (or separate with commas) for failover pools; the first is the primary
     #[arg(long, value_delimiter = ',')]
@@ -258,6 +272,10 @@ fn main() -> Result<()> {
     if !cli.tune_candidate.is_empty() {
         return tune_candidates(cli.device, cli.k.unwrap_or(16384), &cli.tune_candidate, cli.tune_seconds);
     }
+    if let Some(path) = &cli.validate_candidate {
+        ensure!(cli.variant.unwrap_or(780) == 780, "candidate validation requires kernel 780");
+        return candidate_check::run(cli.device, path, cli.max_temp, cli.power_limit);
+    }
     let tune_opts = tune::Options {
         tune: cli.tune,
         if_missing: cli.tune_only,
@@ -279,6 +297,20 @@ fn main() -> Result<()> {
         Kernel::K780 => 65536,
     });
     let profile = Profile::new(kernel, k)?;
+    if cli.benchmark {
+        ensure!(cli.seconds.is_finite() && cli.seconds > 0.0, "--benchmark requires a finite positive --seconds");
+        ensure!(cli.benchmark_warmup_seconds.is_finite() && cli.benchmark_warmup_seconds >= 0.0, "benchmark warm-up must be finite and nonnegative");
+        if let Some(name) = &cli.kernel_variant {
+            let index = kernels::VARIANTS.iter().position(|(n, _)| *n == name).ok_or_else(|| anyhow::anyhow!("unknown --kernel-variant {name}"))?;
+            kernels::select(index);
+        }
+        let candidate = cli.benchmark_library.as_deref().map(kernels::load_full_candidate).transpose()?;
+        return benchmark::run(benchmark::Args {
+            device: cli.device, profile, seconds: cli.seconds,
+            warmup_seconds: cli.benchmark_warmup_seconds, depth: cli.depth as usize,
+            max_temp: cli.max_temp, power_limit: cli.power_limit, candidate,
+        });
+    }
     if cli.tune_only {
         ensure!(kernel == Kernel::K780, "kernel tuning applies to kernel 780");
         return tune_only(cli.device, k, &tune_opts);
