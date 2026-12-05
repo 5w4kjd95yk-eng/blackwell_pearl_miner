@@ -196,11 +196,12 @@ impl Guard {
     pub fn start(pci_bus_id: &str, power_limit_w: Option<f64>, max_temp_c: u32) -> Result<Self> {
         let nvml = Nvml::open(pci_bus_id)?;
         let sample = move |n: &Nvml| -> Result<()> {
-            let (t, p) = (n.temperature_c()?, n.power_limit_w()?);
+            let t = n.temperature_c()?;
             if t >= max_temp_c {
                 bail!("mining stopped: GPU temperature {t} °C (limit {max_temp_c} °C)");
             }
             if let Some(required) = power_limit_w {
+                let p = n.power_limit_w()?;
                 if (p - required).abs() > 0.5 {
                     bail!("mining stopped: power limit {p} W, required {required} W");
                 }
