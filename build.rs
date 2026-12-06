@@ -78,7 +78,10 @@ fn main() {
         includes.push(format!("-I{}", cccl.display()));
     }
     let mut common: Vec<String> = ["-O3", "-std=c++20", "--expt-relaxed-constexpr", "-gencode=arch=compute_120a,code=sm_120a", "-diag-suppress", "549"].map(String::from).to_vec();
-    common.extend(if windows { ["-Xcompiler", "/Zc:__cplusplus"] } else { ["-Xcompiler", "-fPIC"] }.map(String::from));
+    // CUDA's CCCL headers require MSVC's standard-conforming preprocessor.
+    // CUTLASS needs /permissive to avoid MSVC's dependent alias-template error:
+    // https://github.com/NVIDIA/cutlass/issues/3065
+    common.extend(if windows { ["-Xcompiler", "/permissive,/Zc:__cplusplus,/Zc:preprocessor"] } else { ["-Xcompiler", "-fPIC"] }.map(String::from));
     // Windows: nvcc needs cl.exe; take the one Rust's MSVC toolchain uses (with its INCLUDE/LIB).
     let msvc = if windows { find_msvc() } else { None };
     let nvcc_cmd = || {
@@ -166,5 +169,7 @@ fn link_driver(cuda: &std::path::Path, windows: bool) {
         println!("cargo:rustc-link-search=native={}", cuda.join("lib64/stubs").display());
         println!("cargo:rustc-link-search=native={}", cuda.join("targets/x86_64-linux/lib/stubs").display());
     }
-    println!("cargo:rustc-link-lib=dylib=cuda");
+    // CUDA 13.5's Windows cuda.lib contains driver loader code rather than
+    // __imp_cu* imports. Static linkage also accepts older import libraries.
+    println!("cargo:rustc-link-lib={}cuda", if windows { "static=" } else { "dylib=" });
 }

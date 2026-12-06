@@ -185,6 +185,21 @@ impl Drop for Nvml {
     }
 }
 
+fn check_limits(t: u32, max_temp_c: u32, power_limit_w: Option<f64>, read_power_limit: impl FnOnce() -> Result<f64>) -> Result<()> {
+    if t >= max_temp_c {
+        bail!("mining stopped: GPU temperature {t} °C (limit {max_temp_c} °C)");
+    }
+    // Some GPUs (including laptops) cannot report the adjustable power limit.
+    // Only require that telemetry when the user explicitly requests the check.
+    if let Some(required) = power_limit_w {
+        let p = read_power_limit()?;
+        if (p - required).abs() > 0.5 {
+            bail!("mining stopped: power limit {p} W, required {required} W");
+        }
+    }
+    Ok(())
+}
+
 /// Telemetry guard: stops mining at `max_temp_c` or, if requested, at a power limit other than the required one.
 pub struct Guard {
     stop: Arc<AtomicBool>,
@@ -196,16 +211,7 @@ impl Guard {
     pub fn start(pci_bus_id: &str, power_limit_w: Option<f64>, max_temp_c: u32) -> Result<Self> {
         let nvml = Nvml::open(pci_bus_id)?;
         let sample = move |n: &Nvml| -> Result<()> {
-            let (t, p) = (n.temperature_c()?, n.power_limit_w()?);
-            if t >= max_temp_c {
-                bail!("mining stopped: GPU temperature {t} °C (limit {max_temp_c} °C)");
-            }
-            if let Some(required) = power_limit_w {
-                if (p - required).abs() > 0.5 {
-                    bail!("mining stopped: power limit {p} W, required {required} W");
-                }
-            }
-            Ok(())
+            check_limits(n.temperature_c()?, max_temp_c, power_limit_w, || n.power_limit_w())
         };
         sample(&nvml)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -241,5 +247,30 @@ impl Drop for Guard {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_limit_is_not_queried_unless_requested() {
+        check_limits(50, 85, None, || panic!("unexpected power-limit query")).unwrap();
+    }
+
+    #[test]
+    fn temperature_guard_still_stops_at_limit() {
+        let err = check_limits(85, 85, None, || panic!("unexpected power-limit query")).unwrap_err();
+        assert!(err.to_string().contains("GPU temperature 85"));
+    }
+
+    #[test]
+    fn explicit_power_limit_still_requires_readable_matching_limit() {
+        check_limits(50, 85, Some(95.0), || Ok(95.0)).unwrap();
+        let err = check_limits(50, 85, Some(80.0), || Ok(95.0)).unwrap_err();
+        assert!(err.to_string().contains("power limit 95 W, required 80 W"));
+        let err = check_limits(50, 85, Some(95.0), || bail!("NVML power limit failed: status 3")).unwrap_err();
+        assert!(err.to_string().contains("NVML power limit failed: status 3"));
     }
 }
