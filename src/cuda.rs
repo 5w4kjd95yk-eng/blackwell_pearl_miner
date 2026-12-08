@@ -25,7 +25,7 @@ pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
-#[link(name = "cuda")]
+// build.rs selects the CUDA driver library and linkage for the target platform.
 extern "C" {
     fn cuInit(flags: c_uint) -> CUresult;
     fn cuDeviceGet(dev: *mut CUdevice, ordinal: c_int) -> CUresult;
