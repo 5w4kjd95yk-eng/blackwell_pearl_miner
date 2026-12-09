@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: ISC
 // FP8 (PIP-3 / cert v4) mining kernel derived from kernel 780 u6.
-// CTA tile 160x256 (8 warps 2x4, warp tile 80x64), mma.sync m16n8k32 e4m3 -> f32 (bit-exact B200 replay on sm_120),
+// Default CTA tile 160x256 (8 warps 2x4, warp tile 80x64), SM120 unity-scale block-scaled E4M3 -> f32.
+// F780_MX=0 retains the legacy MMA for bit-exact differential checks and benchmarks.
 // operands A' (M x K) and B' (N x K) pre-noised/quantized and pre-packed in fragment order, streamed through an
 // NS-stage cp.async.bulk ring. Epilogue: lottery tiles 16x32 (h x w); each tile row (32 cells) is one jackpot lane:
 // x = rotl13(x * 0x9E3779B1 + bits(cell)) in column order; 16 lanes -> 64-byte message -> keyed BLAKE3 (jackpot key)
@@ -20,17 +21,25 @@
 #define F780_DB 1
 #endif
 #ifndef F780_SWZ
-#define F780_SWZ (1 << 20)  // default: column-major over all row blocks (A' should fit in L2, 64 MiB)
+#define F780_SWZ (1 << 20)  // default: column-major over all row blocks; retain A' in L2 when it fits
 #endif
 #ifndef F780_DIAG_NOLOAD
 #define F780_DIAG_NOLOAD 0
 #endif
+#ifndef F780_BN
+#define F780_BN 256
+#endif
+#ifndef F780_MX
+#define F780_MX 1
+#endif
 
 namespace f780 {
-constexpr int BM = 160, BN = 256, WM = 80, WN = 64, MI = WM / 16, NJ = WN / 8, NT = 256, NS = F780_NS;
+constexpr int BM = 160, BN = F780_BN, WM = 80, WN = 64, MI = WM / 16, NJ = WN / 8, NT = (BM / WM) * (BN / WN) * 32, NS = F780_NS;
 constexpr int FA = BM / 16, FB = BN / 16;           // 16-row fragments per CTA tile
 constexpr int STA = FA * 512, STB = FB * 512, STG = STA + STB;  // bytes per K32 stage
 constexpr int OFF_STG = 0, OFF_BAR = NS * STG, SHARED = OFF_BAR + NS * 8;
+static_assert(BN == 128 || BN == 256, "supported experiment tile widths");
+static_assert(NS >= 2, "pipeline needs at least two stages");
 static_assert(SHARED <= 101376 - 1024, "smem");
 constexpr int TH = 16, TW = 32;                      // lottery tile
 
@@ -49,9 +58,18 @@ __device__ __forceinline__ unsigned sa(const void *p) { return (unsigned)__cvta_
 #define LDS4(a, r0, r1, r2, r3) asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a) : "memory")
 
 __device__ __forceinline__ void mma(float *c, const uint32_t *a, const uint32_t *b) {
+#if F780_MX
+  // UE8M0 code 127 is exactly 1.0. Select byte/thread zero for both scales;
+  // the original E4M3 values and K32 accumulation order stay unchanged.
+  asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+               "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%10},{%11,%12};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(127u), "h"(uint16_t(0)), "h"(uint16_t(0)));
+#else
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 
 // ---- BLAKE3 single-block keyed compression ----
@@ -296,7 +314,7 @@ PM_API int pm_f780_pack(const void *src, void *dst, int rows, int K, int isB, vo
 PM_API int pm_f780_launch(const void *pa, const void *pb, int m, int n, int k, const void *key, const void *bound, void *count, void *hits, int cap,
                            void *digests, int grid, void *stream, void *cyc) {
   using namespace f780;
-  if (m % BM || n % BN || k % 32 || k < 32 * NS) return cudaErrorInvalidValue;
+  if (m <= 0 || n <= 0 || m % BM || n % BN || k % (F780_DB ? 64 : 32) || k < 32 * NS) return cudaErrorInvalidValue;
   Params p{(const uint8_t *)pa, (const uint8_t *)pb, m, n, k, (const uint32_t *)key, (const uint32_t *)bound, (uint32_t *)count, (uint32_t *)hits, cap, (uint32_t *)digests, (unsigned long long *)cyc};
   auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SHARED);
   if (e) return e;
@@ -306,4 +324,19 @@ PM_API int pm_f780_launch(const void *pa, const void *pb, int m, int n, int k, c
   }
   kernel<<<grid, NT, SHARED, (cudaStream_t)stream>>>(p);
   return cudaGetLastError();
+}
+
+// Optional experiment metadata; the production launch ABI is unchanged.
+PM_API int pm_f780_config(int field) {
+  const int values[] = {f780::BM, f780::BN, f780::NT, f780::SHARED, F780_NS, F780_MX};
+  if (field == 6) {
+    cudaFuncAttributes attr{};
+    return cudaFuncGetAttributes(&attr, f780::kernel) == cudaSuccess ? attr.numRegs : -1;
+  }
+  if (field == 7) {
+    int blocks = 0;
+    if (cudaFuncSetAttribute(f780::kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, f780::SHARED) != cudaSuccess) return -1;
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, f780::kernel, f780::NT, f780::SHARED) == cudaSuccess ? blocks : -1;
+  }
+  return field >= 0 && field < 6 ? values[field] : -1;
 }
