@@ -83,6 +83,39 @@ the FP8 kernel is experimental (verified against the reference, but not yet mine
 no pool accepts FP8 shares yet). Please share your results (GPU, power limit, output) in a
 GitHub issue.
 
+### Short FP8 optimization experiments
+
+FP8 now uses the SM120 block-scaled MMA instruction with scales exactly equal to one.
+The E4M3 operands, FP32 accumulation order and lottery epilogue are preserved. The old
+instruction remains available at build time with `F780_MX=0` for differential checks.
+This changes the experimental FP8 path; normal INT7 pool mining uses its existing kernels.
+
+[`tools/fp8-experiments.py`](tools/fp8-experiments.py) builds isolated candidates, checks
+all embedded reference tickets and compares full digests and hit sets on additional jobs.
+It also checks persistent grids, multiple K values, different keys and hit-buffer overflow.
+Python 3 (standard library), nvcc and an SM120 GPU are required. Linux/WSL is supported.
+
+```bash
+python3 tools/fp8-experiments.py build --name baseline --define MX=0
+python3 tools/fp8-experiments.py build --name optimized --define MX=1
+python3 tools/fp8-experiments.py verify --candidate target/fp8-experiments/optimized.so --output target/fp8-experiments/optimized.verify.json
+python3 tools/fp8-experiments.py bench --candidate target/fp8-experiments/optimized.so --verified target/fp8-experiments/optimized.verify.json --seconds 24 --output target/fp8-experiments/optimized.bench.json
+```
+
+Each benchmark includes a short GPU warm-up and interleaves baseline/candidate windows.
+The default is 20 seconds; `--seconds` accepts 5–27, reserving time within a 30-second
+session for draining and telemetry. Compilation, correctness checks and input preparation
+are separate. Benchmarks use deterministic non-repeating finite E4M3 inputs at
+1600×10496×16384, and report wall-clock TMAC/s, CUDA event timings, telemetry and build hashes.
+They exclude operand preparation, proofs and pool traffic. Temperature protection defaults
+to 85 °C. Verification JSON must match both benchmarked library binaries.
+
+Candidate build knobs are `MX`, `BN` (128 or 256), `NS` (pipeline stages), `DB` (register
+double buffering) and `SWZ` (row-block grouping; 0 means row-major traversal). Keep `MX=0`
+explicit when comparing another idea with the old arithmetic path. `--grid-mult 2` on
+`bench` tests two persistent blocks per SM. Every build saves its compiler resource report;
+benchmark metadata also records the device's L2 size and CUDA occupancy estimate.
+
 ## Requirements
 
 * Linux x86_64, or Windows 10/11 x86_64 ([Windows](#windows), new and not yet tested on real hardware)
